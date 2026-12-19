@@ -19,7 +19,6 @@
 
 ## 알아둘 점
 - 기본은 초성만 맞으면 정답(STRICT_DICT 미설정). `STRICT_DICT=1`이면 words.js 단어만 인정. 실서비스는 표준국어대사전/우리말샘 데이터로 교체 필요
-- 플레이어 데이터는 data/players.json에 저장. Render 무료 플랜은 재시작 시 초기화되므로 영구 저장은 DB로 교체 필요
 
 ## 사운드
 - 음원 파일 없이 브라우저(Web Audio)에서 직접 합성: `public/audio.js`
@@ -27,3 +26,19 @@
 - 우상단 🎵/🔊 버튼으로 켜고 끄기 (설정은 브라우저에 저장). 브라우저 정책상 첫 클릭/터치 이후부터 소리가 남
 - 곡·효과음 수정: `audio.js`의 `THEMES`(멜로디 배열)와 `SFX`
 - 실제 mp3로 바꾸고 싶으면 `public/`에 파일을 넣고 `Sound.sfx`/`theme` 내부만 `new Audio()` 재생으로 교체
+
+## 데이터 저장 (PostgreSQL)
+플레이어 데이터(닉네임, 포인트, XP, 보유 차량, 장착 차량, 승수)는 `players` 테이블에 저장됩니다. 테이블은 서버 시작 시 자동 생성됩니다.
+
+- `DATABASE_URL` 환경변수가 있으면 PostgreSQL, 없으면 `data/players.json` 파일(개발용)을 사용합니다.
+- 로컬 실행 예: `DATABASE_URL=postgres://user:pass@localhost:5432/typing_race npm start`
+- SSL: 로컬/Render 내부 주소는 평문, 그 외(Neon, Render 외부 주소 등)는 자동으로 SSL. 강제로 끄려면 `PGSSL=disable`
+- 저장 방식: 접속 시 DB에서 불러와 메모리에 두고, 변경 후 약 0.3초 뒤 저장. 접속이 끊기거나 서버가 종료(SIGTERM)될 때도 저장. DB 장애 중에는 5초마다 재시도하며 서버는 계속 동작
+- 시작 시 DB에 연결하지 못하면 최대 5회(약 30초) 재시도 후 종료
+- 서버 인스턴스는 1개만 사용하세요 (메모리 캐시 방식이라 여러 개 띄우면 포인트가 어긋날 수 있음)
+
+### 배포 시 DB 선택
+Render 무료 웹 서비스의 디스크는 재시작/재배포마다 초기화되어 파일 저장은 쓸 수 없습니다.
+- **Render 무료 Postgres**: 생성 30일 뒤 만료(14일 유예 후 데이터 삭제), 백업 없음 → 테스트용으로만 권장
+- **Neon 무료 플랜**: 프로젝트당 1GB, 문서상 만료 조항 없음. 5분 유휴 시 자동 일시정지라 첫 접속이 잠깐 느릴 수 있음(서버가 재시도 처리)
+- 어느 쪽이든 연결 문자열을 Render 서비스의 Environment에 `DATABASE_URL`로 넣으면 끝입니다 (Render끼리는 Internal Database URL 사용)

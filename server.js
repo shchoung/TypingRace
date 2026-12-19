@@ -7,11 +7,11 @@ const path = require('path');
 const { WebSocketServer } = require('ws');
 const WORDS = require('./words');
 const { CARS, CAR_MAP } = require('./cars');
+const { createStore } = require('./store');
 
 // ───────── 설정 ─────────
 const PORT = process.env.PORT || 3000;
 const STRICT_DICT = process.env.STRICT_DICT === '1'; // 1이면 words.js에 있는 단어만 정답 인정
-const DB_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'players.json');
 const MAX_PLAYERS = 10;
 const TRACK_LEN = 100;       // 결승선까지의 거리
 const BASE_STEP = 8;         // 정답 1개당 기본 전진 거리
@@ -51,25 +51,16 @@ function makePrompts(n) {
   return out;
 }
 
-// ───────── 플레이어 저장소 (JSON 파일) ─────────
-// 주의: Render 무료 플랜은 디스크가 재배포/재시작 시 초기화됩니다. 영구 저장이 필요하면 DB로 교체하세요.
-let db = {};
-try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { db = {}; }
-let saveTimer = null;
-function saveDb() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-      fs.writeFile(DB_FILE, JSON.stringify(db), () => {});
-    } catch {}
-  }, 500);
-}
+// ───────── 플레이어 저장소 (store.js: DATABASE_URL 이 있으면 PostgreSQL, 없으면 JSON 파일) ─────────
+// 접속(hello) 때 DB에서 불러와 메모리에 두고, 값을 바꾼 뒤 store.touch(id) 로 저장 예약한다.
+const store = createStore();
 const levelOf = (p) => Math.floor(p.xp / XP_PER_LEVEL) + 1;
-function getProfile(id, nick) {
-  if (!db[id]) db[id] = { nick: '손님', points: 0, xp: 0, owned: ['kickboard'], car: 'kickboard', wins: 0, races: 0 };
-  if (nick) db[id].nick = String(nick).trim().slice(0, 12) || db[id].nick;
-  return db[id];
+const getProfile = (id) => store.get(id);
+function applyNick(id, nick) {
+  const prof = store.get(id);
+  const n = String(nick || '').trim().slice(0, 12);
+  if (n) { prof.nick = n; store.touch(id); }
+  return prof;
 }
 const publicProfile = (p) => ({ ...p, level: levelOf(p), nextLevelXp: levelOf(p) * XP_PER_LEVEL });
 
@@ -255,10 +246,10 @@ function endRace(room) {
       const prof = getProfile(p.id);
       prof.points += points; prof.xp += xp; prof.races += 1;
       if (rank === 1 && !solo) prof.wins += 1;
+      store.touch(p.id);
     }
     return { id: p.id, nick: p.nick, ai: p.ai, carId: p.carId, rank, pos: +r.st[p.id].pos.toFixed(1), done: r.st[p.id].done, points, xp };
   });
-  saveDb();
   room.state = 'waiting';
   room.race = null;
   for (const p of room.players.values()) {
@@ -286,18 +277,27 @@ function onAnswer(ws, text) {
 
 // ───────── 메시지 처리 ─────────
 const handlers = {
-  hello(ws, m) {
+  async hello(ws, m) {
+    if (ws.pid || ws.helloing) return;   // 접속당 hello 는 한 번만
     const id = String(m.playerId || '');
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return send(ws, { type: 'error', message: '잘못된 플레이어 ID' });
+    ws.helloing = true;
+    try {
+      await store.acquire(id);                  // DB에서 프로필 로드 (없으면 새로 생성)
+    } catch (e) {
+      ws.helloing = false;
+      console.error('[db] 프로필 로드 실패:', e.message);
+      return send(ws, { type: 'error', message: '서버 데이터베이스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.' });
+    }
+    ws.helloing = false;
+    if (ws.readyState !== 1) { store.release(id); return; }   // 로딩 중에 접속이 끊긴 경우
     ws.pid = id;
-    const prof = getProfile(id, m.nick);
-    saveDb();
+    const prof = applyNick(id, m.nick);
     send(ws, { type: 'welcome', profile: publicProfile(prof), cars: CARS, config: { maxPlayers: MAX_PLAYERS, points: POINTS } });
     send(ws, { type: 'rooms', rooms: lobbyList() });
   },
   set_nick(ws, m) {
-    const prof = getProfile(ws.pid, m.nick);
-    saveDb();
+    const prof = applyNick(ws.pid, m.nick);
     send(ws, { type: 'profile', profile: publicProfile(prof) });
   },
   list_rooms(ws) { send(ws, { type: 'rooms', rooms: lobbyList() }); },
@@ -366,7 +366,7 @@ const handlers = {
   select_car(ws, m) {
     const prof = getProfile(ws.pid);
     if (!prof.owned.includes(m.carId)) return send(ws, { type: 'error', message: '보유하지 않은 차입니다.' });
-    prof.car = m.carId; saveDb();
+    prof.car = m.carId; store.touch(ws.pid);
     const room = rooms.get(ws.roomId);
     if (room && room.state === 'waiting') { room.players.get(ws.pid).carId = m.carId; pushRoom(room); }
     send(ws, { type: 'profile', profile: publicProfile(prof) });
@@ -377,7 +377,7 @@ const handlers = {
     if (prof.owned.includes(car.id)) return send(ws, { type: 'error', message: '이미 보유 중입니다.' });
     if (levelOf(prof) < car.levelReq) return send(ws, { type: 'error', message: `레벨 ${car.levelReq} 이상이 필요합니다.` });
     if (prof.points < car.price) return send(ws, { type: 'error', message: '포인트가 부족합니다.' });
-    prof.points -= car.price; prof.owned.push(car.id); saveDb();
+    prof.points -= car.price; prof.owned.push(car.id); store.touch(ws.pid);
     send(ws, { type: 'profile', profile: publicProfile(prof), notice: `${car.name} 구매 완료!` });
   },
 };
@@ -406,10 +406,17 @@ wss.on('connection', (ws) => {
     try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m.type !== 'string') return;
     if (m.type !== 'hello' && !ws.pid) return;
-    const h = handlers[m.type];
-    if (h) { try { h(ws, m); } catch (e) { console.error(e); } }
+    if (!Object.hasOwn(handlers, m.type)) return;
+    try {
+      const r = handlers[m.type](ws, m);
+      if (r && r.catch) r.catch((e) => console.error(e));   // async 핸들러(hello)의 에러 처리
+    } catch (e) { console.error(e); }
   });
-  ws.on('close', () => { clients.delete(ws); if (ws.roomId) leaveRoom(ws); });
+  ws.on('close', () => {
+    clients.delete(ws);
+    if (ws.roomId) leaveRoom(ws);
+    if (ws.pid) store.release(ws.pid).catch((e) => console.error('[db] release 실패:', e.message));   // 마지막 접속이면 저장 후 캐시 정리
+  });
 });
 // 끊긴 연결 정리 + Render 무료 플랜 유휴 연결 유지
 setInterval(() => {
@@ -419,4 +426,20 @@ setInterval(() => {
   }
 }, 25000);
 
-server.listen(PORT, () => console.log(`타자 레이싱 서버 실행 중: http://localhost:${PORT}`));
+// ───────── 시작 / 종료 ─────────
+// DB 준비(테이블 생성 포함)가 끝난 뒤에 접속을 받는다.
+store.init().then(() => {
+  server.listen(PORT, () => console.log(`타자 레이싱 서버 실행 중: http://localhost:${PORT}\n저장소: ${store.mode}`));
+}).catch((e) => { console.error('[db] 초기화 실패, 종료합니다:', e.message); process.exit(1); });
+
+// Render 는 재배포/재시작 때 SIGTERM 을 보낸다 → 아직 저장 안 된 변경을 DB에 쓰고 종료
+let closing = false;
+async function shutdown(sig) {
+  if (closing) return; closing = true;
+  console.log(`${sig} 수신, 저장 후 종료합니다…`);
+  setTimeout(() => process.exit(1), 8000).unref();   // 저장이 멈춰도 무한 대기하지 않음
+  try { await store.close(); } catch (e) { console.error('[db] 종료 중 오류:', e.message); }
+  process.exit(0);
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
