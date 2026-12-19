@@ -5,13 +5,12 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
-const WORDS = require('./words');
+const { loadDictionary, initials } = require('./dict');
 const { CARS, CAR_MAP } = require('./cars');
 const { createStore } = require('./store');
 
 // ───────── 설정 ─────────
 const PORT = process.env.PORT || 3000;
-const STRICT_DICT = process.env.STRICT_DICT === '1'; // 1이면 words.js에 있는 단어만 정답 인정
 const MAX_PLAYERS = 10;
 const TRACK_LEN = 100;       // 결승선까지의 거리
 const BASE_STEP = 8;         // 정답 1개당 기본 전진 거리
@@ -23,33 +22,19 @@ const SOLO_POINTS = 20;             // 혼자 플레이(상대 없음) 1등 포�
 const XP_BASE = 20, XP_WIN = 30, XP_SECOND = 15;
 const XP_PER_LEVEL = 100;
 
-// ───────── 한글 초성 ─────────
-const CHO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
-const initials = (w) =>
-  [...w].map((ch) => {
-    const c = ch.charCodeAt(0);
-    return c >= 0xac00 && c <= 0xd7a3 ? CHO[Math.floor((c - 0xac00) / 588)] : ch;
-  }).join('');
-const WORD_SET = new Set(WORDS);
+// ───────── 사전 / 초성 문제 (dict.js) ─────────
+// dict/words.txt(표준국어대사전·우리말샘에서 변환한 사전)가 있으면 사전에 있는 단어만 정답으로 인정한다.
+// 없으면 내장 소형 목록으로 동작하며, 이때는 초성만 맞으면 정답이다. STRICT_DICT=0/1 로 직접 지정할 수도 있다.
+const DICT = loadDictionary();
+const STRICT_DICT = process.env.STRICT_DICT ? process.env.STRICT_DICT === '1' : DICT.external;
 
 function validate(text, ini) {
   if (text.length !== ini.length) return false;
   if (!/^[가-힣]+$/.test(text)) return false;
   if (initials(text) !== ini) return false;
-  return STRICT_DICT ? WORD_SET.has(text) : true;
+  return STRICT_DICT ? DICT.has(text) : true;
 }
-
-function makePrompts(n) {
-  const out = [], used = new Set();
-  while (out.length < n) {
-    const w = WORDS[Math.floor(Math.random() * WORDS.length)];
-    const ini = initials(w);
-    if (used.has(ini)) continue;
-    used.add(ini);
-    out.push({ ini, sample: w });
-  }
-  return out;
-}
+const makePrompts = (n) => DICT.makePrompts(n);
 
 // ───────── 플레이어 저장소 (store.js: DATABASE_URL 이 있으면 PostgreSQL, 없으면 JSON 파일) ─────────
 // 접속(hello) 때 DB에서 불러와 메모리에 두고, 값을 바꾼 뒤 store.touch(id) 로 저장 예약한다.
@@ -429,7 +414,9 @@ setInterval(() => {
 // ───────── 시작 / 종료 ─────────
 // DB 준비(테이블 생성 포함)가 끝난 뒤에 접속을 받는다.
 store.init().then(() => {
-  server.listen(PORT, () => console.log(`타자 레이싱 서버 실행 중: http://localhost:${PORT}\n저장소: ${store.mode}`));
+  server.listen(PORT, () => console.log(
+    `타자 레이싱 서버 실행 중: http://localhost:${PORT}\n저장소: ${store.mode}\n` +
+    `사전: ${DICT.source} (${DICT.size.toLocaleString()}단어, 출제 패턴 ${DICT.patterns.toLocaleString()}개) — 정답 판정: ${STRICT_DICT ? '사전 단어만 인정' : '초성만 맞으면 인정'}`));
 }).catch((e) => { console.error('[db] 초기화 실패, 종료합니다:', e.message); process.exit(1); });
 
 // Render 는 재배포/재시작 때 SIGTERM 을 보낸다 → 아직 저장 안 된 변경을 DB에 쓰고 종료
