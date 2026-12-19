@@ -1,0 +1,422 @@
+// 타자 레이싱(초성 단어 게임) 멀티플레이 서버
+// 실행: npm install && npm start  (기본 포트 3000, Render는 PORT 환경변수 자동 사용)
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer } = require('ws');
+const WORDS = require('./words');
+const { CARS, CAR_MAP } = require('./cars');
+
+// ───────── 설정 ─────────
+const PORT = process.env.PORT || 3000;
+const STRICT_DICT = process.env.STRICT_DICT === '1'; // 1이면 words.js에 있는 단어만 정답 인정
+const DB_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'players.json');
+const MAX_PLAYERS = 10;
+const TRACK_LEN = 100;       // 결승선까지의 거리
+const BASE_STEP = 8;         // 정답 1개당 기본 전진 거리
+const PROMPT_COUNT = 24;     // 한 판에 미리 만들어 두는 문제 수
+const WRONG_STUN_MS = 1200;  // 오답 시 입력 정지 시간
+const RACE_TIMEOUT_MS = 150000;
+const POINTS = { 1: 100, 2: 50 };   // 1등, 2등 포인트
+const SOLO_POINTS = 20;             // 혼자 플레이(상대 없음) 1등 포인트
+const XP_BASE = 20, XP_WIN = 30, XP_SECOND = 15;
+const XP_PER_LEVEL = 100;
+
+// ───────── 한글 초성 ─────────
+const CHO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+const initials = (w) =>
+  [...w].map((ch) => {
+    const c = ch.charCodeAt(0);
+    return c >= 0xac00 && c <= 0xd7a3 ? CHO[Math.floor((c - 0xac00) / 588)] : ch;
+  }).join('');
+const WORD_SET = new Set(WORDS);
+
+function validate(text, ini) {
+  if (text.length !== ini.length) return false;
+  if (!/^[가-힣]+$/.test(text)) return false;
+  if (initials(text) !== ini) return false;
+  return STRICT_DICT ? WORD_SET.has(text) : true;
+}
+
+function makePrompts(n) {
+  const out = [], used = new Set();
+  while (out.length < n) {
+    const w = WORDS[Math.floor(Math.random() * WORDS.length)];
+    const ini = initials(w);
+    if (used.has(ini)) continue;
+    used.add(ini);
+    out.push({ ini, sample: w });
+  }
+  return out;
+}
+
+// ───────── 플레이어 저장소 (JSON 파일) ─────────
+// 주의: Render 무료 플랜은 디스크가 재배포/재시작 시 초기화됩니다. 영구 저장이 필요하면 DB로 교체하세요.
+let db = {};
+try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { db = {}; }
+let saveTimer = null;
+function saveDb() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try {
+      fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
+      fs.writeFile(DB_FILE, JSON.stringify(db), () => {});
+    } catch {}
+  }, 500);
+}
+const levelOf = (p) => Math.floor(p.xp / XP_PER_LEVEL) + 1;
+function getProfile(id, nick) {
+  if (!db[id]) db[id] = { nick: '손님', points: 0, xp: 0, owned: ['kickboard'], car: 'kickboard', wins: 0, races: 0 };
+  if (nick) db[id].nick = String(nick).trim().slice(0, 12) || db[id].nick;
+  return db[id];
+}
+const publicProfile = (p) => ({ ...p, level: levelOf(p), nextLevelXp: levelOf(p) * XP_PER_LEVEL });
+
+// ───────── 방/연결 관리 ─────────
+const rooms = new Map();
+let roomSeq = 1, aiSeq = 1;
+const clients = new Set();
+
+const send = (ws, msg) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
+const broadcast = (room, msg) => { for (const p of room.players.values()) if (!p.ai) send(p.ws, msg); };
+
+function roomState(room) {
+  return {
+    id: room.id, name: room.name, host: room.host, max: room.max, state: room.state, private: room.private,
+    players: [...room.players.values()].map((p) => ({ id: p.id, nick: p.nick, ai: p.ai, carId: p.carId })),
+  };
+}
+function lobbyList() {
+  return [...rooms.values()]
+    .filter((r) => r.state === 'waiting' && !r.private)
+    .map((r) => ({ id: r.id, name: r.name, count: r.players.size, max: r.max, host: r.players.get(r.host)?.nick }));
+}
+function pushLobby() {
+  const list = lobbyList();
+  for (const ws of clients) if (!ws.roomId) send(ws, { type: 'rooms', rooms: list });
+}
+function pushRoom(room) { broadcast(room, { type: 'room', room: roomState(room) }); }
+
+function createRoom(ws, { name, max, ai, isPrivate }) {
+  const prof = getProfile(ws.pid);
+  const room = {
+    id: String(roomSeq++), name: String(name || `${prof.nick}의 방`).slice(0, 20),
+    max: Math.min(MAX_PLAYERS, Math.max(2, parseInt(max) || MAX_PLAYERS)),
+    host: ws.pid, state: 'waiting', private: !!isPrivate, players: new Map(), race: null,
+  };
+  rooms.set(room.id, room);
+  addHuman(room, ws);
+  const aiCount = Math.min(Math.max(0, parseInt(ai) || 0), room.max - 1);
+  for (let i = 0; i < aiCount; i++) addAI(room);
+  return room;
+}
+function addHuman(room, ws) {
+  const prof = getProfile(ws.pid);
+  room.players.set(ws.pid, { id: ws.pid, nick: prof.nick, ai: false, ws, carId: prof.car });
+  ws.roomId = room.id;
+}
+function addAI(room) {
+  if (room.players.size >= room.max) return false;
+  const humans = [...room.players.values()].filter((p) => !p.ai);
+  const avgTier = humans.length ? Math.round(humans.reduce((a, p) => a + CAR_MAP[p.carId].tier, 0) / humans.length) : 0;
+  const tier = Math.max(0, Math.min(8, avgTier + Math.floor(Math.random() * 3) - 1));
+  const choices = CARS.filter((c) => c.tier === tier);
+  const car = choices[Math.floor(Math.random() * choices.length)];
+  const id = `ai-${aiSeq++}`;
+  const names = ['번개', '로켓', '질주왕', '터보', '쌩쌩이', '바람돌이', '드리프트', '초성왕', '타자신', '속도광'];
+  room.players.set(id, { id, nick: `🤖${names[Math.floor(Math.random() * names.length)]}`, ai: true, carId: car.id });
+  return true;
+}
+
+function leaveRoom(ws) {
+  const room = rooms.get(ws.roomId);
+  ws.roomId = null;
+  if (!room) return;
+  room.players.delete(ws.pid);
+  if (room.race) delete room.race.st[ws.pid];
+  const humans = [...room.players.values()].filter((p) => !p.ai);
+  if (!humans.length) { destroyRoom(room); pushLobby(); return; }
+  if (room.host === ws.pid) room.host = humans[0].id;
+  if (room.state === 'racing') checkRaceEnd(room);
+  if (rooms.has(room.id)) pushRoom(room);
+  pushLobby();
+}
+function destroyRoom(room) {
+  clearInterval(room.tick); clearTimeout(room.timeout);
+  rooms.delete(room.id);
+}
+
+// ───────── 레이스 ─────────
+function startRace(room) {
+  if (room.state !== 'waiting') return;
+  room.state = 'countdown';
+  pushRoom(room);
+  broadcast(room, { type: 'countdown', seconds: 3 });
+  setTimeout(() => { if (rooms.has(room.id) && room.state === 'countdown') beginRace(room); }, 3000);
+  pushLobby();
+}
+
+function beginRace(room) {
+  const prompts = makePrompts(PROMPT_COUNT);
+  const st = {};
+  const now = Date.now();
+  for (const p of room.players.values()) {
+    const car = CAR_MAP[p.carId];
+    st[p.id] = {
+      idx: 0, pos: 0, stunUntil: 0, skips: car.skips, hints: car.hints, done: false, finishedAt: 0,
+      nextAt: now + 2500 + Math.random() * 2500, // AI용
+    };
+  }
+  room.race = { prompts, st, startedAt: now, finishOrder: [] };
+  room.state = 'racing';
+  broadcast(room, {
+    type: 'race_start', trackLen: TRACK_LEN,
+    lanes: [...room.players.values()].map((p) => ({ id: p.id, nick: p.nick, ai: p.ai, carId: p.carId })),
+  });
+  for (const p of room.players.values()) if (!p.ai) sendPrompt(room, p);
+  room.tick = setInterval(() => tick(room), 250);
+  room.timeout = setTimeout(() => endRace(room), RACE_TIMEOUT_MS);
+  pushRoom(room);
+}
+
+function sendPrompt(room, p) {
+  const s = room.race.st[p.id];
+  const pr = room.race.prompts[s.idx];
+  send(p.ws, { type: 'prompt', idx: s.idx, ini: pr.ini, skips: s.skips, hints: s.hints });
+}
+
+function advance(room, p, { gain = true } = {}) {
+  const r = room.race, s = r.st[p.id], car = CAR_MAP[p.carId];
+  let boosted = false;
+  if (gain) {
+    let step = BASE_STEP * (1 + car.speed);
+    if (Math.random() < car.boost) { step *= 1.6; boosted = true; }
+    s.pos = Math.min(TRACK_LEN, s.pos + step);
+  }
+  s.idx = Math.min(s.idx + 1, r.prompts.length - 1);
+  if (s.pos >= TRACK_LEN) {
+    s.done = true; s.finishedAt = Date.now();
+    r.finishOrder.push(p.id);
+    broadcast(room, { type: 'finished', id: p.id, nick: p.nick, place: r.finishOrder.length });
+    checkRaceEnd(room);
+  } else if (!p.ai) {
+    if (gain) send(p.ws, { type: 'correct', boosted, pos: s.pos });
+    sendPrompt(room, p);
+  }
+}
+
+function tick(room) {
+  if (room.state !== 'racing') return;
+  const r = room.race, now = Date.now();
+  for (const p of room.players.values()) {
+    const s = r.st[p.id];
+    if (!p.ai || !s || s.done) continue;
+    if (now >= s.nextAt) {
+      advance(room, p);
+      const car = CAR_MAP[p.carId];
+      // AI 입력 간격: 약 2.2~5초, 차가 좋을수록 약간 빨라짐
+      s.nextAt = now + (2200 + Math.random() * 2800) * (1 - car.tier * 0.02);
+    }
+  }
+  if (room.state !== 'racing') return;
+  broadcast(room, {
+    type: 'progress',
+    pos: Object.fromEntries(Object.entries(r.st).map(([id, s]) => [id, +s.pos.toFixed(1)])),
+  });
+}
+
+function checkRaceEnd(room) {
+  if (room.state !== 'racing') return;
+  const r = room.race;
+  const humansLeft = [...room.players.values()].some((p) => !p.ai && r.st[p.id] && !r.st[p.id].done);
+  if (!humansLeft) endRace(room);
+}
+
+function endRace(room) {
+  if (room.state !== 'racing') return;
+  clearInterval(room.tick); clearTimeout(room.timeout);
+  const r = room.race;
+  const entries = [...room.players.values()].filter((p) => r.st[p.id]);
+  entries.sort((a, b) => {
+    const sa = r.st[a.id], sb = r.st[b.id];
+    if (sa.done && sb.done) return r.finishOrder.indexOf(a.id) - r.finishOrder.indexOf(b.id);
+    if (sa.done) return -1;
+    if (sb.done) return 1;
+    return sb.pos - sa.pos;
+  });
+  const solo = entries.length === 1;
+  const ranking = entries.map((p, i) => {
+    const rank = i + 1;
+    let points = 0, xp = 0;
+    if (!p.ai) {
+      points = solo ? (rank === 1 ? SOLO_POINTS : 0) : POINTS[rank] || 0;
+      xp = XP_BASE + (solo ? 0 : rank === 1 ? XP_WIN : rank === 2 ? XP_SECOND : 0);
+      const prof = getProfile(p.id);
+      prof.points += points; prof.xp += xp; prof.races += 1;
+      if (rank === 1 && !solo) prof.wins += 1;
+    }
+    return { id: p.id, nick: p.nick, ai: p.ai, carId: p.carId, rank, pos: +r.st[p.id].pos.toFixed(1), done: r.st[p.id].done, points, xp };
+  });
+  saveDb();
+  room.state = 'waiting';
+  room.race = null;
+  for (const p of room.players.values()) {
+    if (!p.ai) send(p.ws, { type: 'result', ranking, profile: publicProfile(getProfile(p.id)) });
+  }
+  pushRoom(room);
+  pushLobby();
+}
+
+function onAnswer(ws, text) {
+  const room = rooms.get(ws.roomId);
+  if (!room || room.state !== 'racing') return;
+  const p = room.players.get(ws.pid), s = room.race.st[ws.pid];
+  if (!p || !s || s.done) return;
+  const now = Date.now();
+  if (now < s.stunUntil) return send(ws, { type: 'wrong', stunMs: s.stunUntil - now });
+  text = String(text || '').trim().slice(0, 20);
+  const pr = room.race.prompts[s.idx];
+  if (validate(text, pr.ini)) return advance(room, p);
+  const car = CAR_MAP[p.carId];
+  const stun = Math.round(WRONG_STUN_MS * (1 - car.shield));
+  s.stunUntil = now + stun;
+  send(ws, { type: 'wrong', stunMs: stun });
+}
+
+// ───────── 메시지 처리 ─────────
+const handlers = {
+  hello(ws, m) {
+    const id = String(m.playerId || '');
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return send(ws, { type: 'error', message: '잘못된 플레이어 ID' });
+    ws.pid = id;
+    const prof = getProfile(id, m.nick);
+    saveDb();
+    send(ws, { type: 'welcome', profile: publicProfile(prof), cars: CARS, config: { maxPlayers: MAX_PLAYERS, points: POINTS } });
+    send(ws, { type: 'rooms', rooms: lobbyList() });
+  },
+  set_nick(ws, m) {
+    const prof = getProfile(ws.pid, m.nick);
+    saveDb();
+    send(ws, { type: 'profile', profile: publicProfile(prof) });
+  },
+  list_rooms(ws) { send(ws, { type: 'rooms', rooms: lobbyList() }); },
+  create_room(ws, m) {
+    if (ws.roomId) return;
+    const room = createRoom(ws, { name: m.name, max: m.max, ai: m.ai });
+    pushRoom(room); pushLobby();
+  },
+  join_room(ws, m) {
+    if (ws.roomId) return;
+    const room = rooms.get(String(m.roomId));
+    if (!room || room.state !== 'waiting') return send(ws, { type: 'error', message: '입장할 수 없는 방입니다.' });
+    if (room.players.size >= room.max) return send(ws, { type: 'error', message: '방이 가득 찼습니다.' });
+    addHuman(room, ws);
+    pushRoom(room); pushLobby();
+  },
+  // 혼자 플레이: ai=true면 AI 3명과 대결, false면 완전 혼자
+  solo(ws, m) {
+    if (ws.roomId) return;
+    const room = createRoom(ws, { name: m.ai ? 'AI 대결' : '혼자 연습', max: m.ai ? 4 : 2, ai: m.ai ? 3 : 0, isPrivate: true });
+    pushRoom(room);
+    startRace(room);
+  },
+  // 빠른 입장: 대기 중인 방이 있으면 입장, 없으면 혼자 플레이
+  quick(ws, m) {
+    if (ws.roomId) return;
+    const open = [...rooms.values()].find((r) => r.state === 'waiting' && !r.private && r.players.size < r.max);
+    if (open) return handlers.join_room(ws, { roomId: open.id });
+    handlers.solo(ws, { ai: !!m.ai });
+  },
+  leave_room(ws) { leaveRoom(ws); send(ws, { type: 'left' }); send(ws, { type: 'rooms', rooms: lobbyList() }); },
+  add_ai(ws) {
+    const room = rooms.get(ws.roomId);
+    if (!room || room.host !== ws.pid || room.state !== 'waiting') return;
+    if (addAI(room)) { pushRoom(room); pushLobby(); }
+  },
+  remove_ai(ws) {
+    const room = rooms.get(ws.roomId);
+    if (!room || room.host !== ws.pid || room.state !== 'waiting') return;
+    const ai = [...room.players.values()].reverse().find((p) => p.ai);
+    if (ai) { room.players.delete(ai.id); pushRoom(room); pushLobby(); }
+  },
+  start(ws) {
+    const room = rooms.get(ws.roomId);
+    if (!room || room.host !== ws.pid) return;
+    startRace(room);
+  },
+  answer(ws, m) { onAnswer(ws, m.text); },
+  skip(ws) {
+    const room = rooms.get(ws.roomId);
+    if (!room || room.state !== 'racing') return;
+    const p = room.players.get(ws.pid), s = room.race.st[ws.pid];
+    if (!p || !s || s.done || s.skips <= 0 || Date.now() < s.stunUntil) return;
+    s.skips -= 1;
+    advance(room, p, { gain: false });
+  },
+  hint(ws) {
+    const room = rooms.get(ws.roomId);
+    if (!room || room.state !== 'racing') return;
+    const s = room.race.st[ws.pid];
+    if (!s || s.done || s.hints <= 0) return;
+    s.hints -= 1;
+    const sample = room.race.prompts[s.idx].sample;
+    send(ws, { type: 'hint', idx: s.idx, text: sample[0] + '○'.repeat(sample.length - 1), hints: s.hints });
+  },
+  select_car(ws, m) {
+    const prof = getProfile(ws.pid);
+    if (!prof.owned.includes(m.carId)) return send(ws, { type: 'error', message: '보유하지 않은 차입니다.' });
+    prof.car = m.carId; saveDb();
+    const room = rooms.get(ws.roomId);
+    if (room && room.state === 'waiting') { room.players.get(ws.pid).carId = m.carId; pushRoom(room); }
+    send(ws, { type: 'profile', profile: publicProfile(prof) });
+  },
+  buy_car(ws, m) {
+    const prof = getProfile(ws.pid), car = CAR_MAP[m.carId];
+    if (!car) return send(ws, { type: 'error', message: '없는 차입니다.' });
+    if (prof.owned.includes(car.id)) return send(ws, { type: 'error', message: '이미 보유 중입니다.' });
+    if (levelOf(prof) < car.levelReq) return send(ws, { type: 'error', message: `레벨 ${car.levelReq} 이상이 필요합니다.` });
+    if (prof.points < car.price) return send(ws, { type: 'error', message: '포인트가 부족합니다.' });
+    prof.points -= car.price; prof.owned.push(car.id); saveDb();
+    send(ws, { type: 'profile', profile: publicProfile(prof), notice: `${car.name} 구매 완료!` });
+  },
+};
+
+// ───────── HTTP + WebSocket ─────────
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json' };
+const server = http.createServer((req, res) => {
+  if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
+  const urlPath = req.url.split('?')[0];
+  const file = path.join(__dirname, 'public', urlPath === '/' ? 'index.html' : urlPath);
+  if (!file.startsWith(path.join(__dirname, 'public'))) { res.writeHead(403); return res.end(); }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+    res.end(data);
+  });
+});
+
+const wss = new WebSocketServer({ server, maxPayload: 2048 });
+wss.on('connection', (ws) => {
+  clients.add(ws);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('message', (raw) => {
+    let m;
+    try { m = JSON.parse(raw); } catch { return; }
+    if (!m || typeof m.type !== 'string') return;
+    if (m.type !== 'hello' && !ws.pid) return;
+    const h = handlers[m.type];
+    if (h) { try { h(ws, m); } catch (e) { console.error(e); } }
+  });
+  ws.on('close', () => { clients.delete(ws); if (ws.roomId) leaveRoom(ws); });
+});
+// 끊긴 연결 정리 + Render 무료 플랜 유휴 연결 유지
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false; ws.ping();
+  }
+}, 25000);
+
+server.listen(PORT, () => console.log(`타자 레이싱 서버 실행 중: http://localhost:${PORT}`));

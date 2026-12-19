@@ -1,0 +1,15 @@
+{
+  "name": "typing-race",
+  "version": "0.1.0",
+  "description": "타자 레이싱 (초성 단어 게임) 멀티플레이 서버",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
