@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>타자 레이싱</title>
+<style>
+  :root { --bg:#0f1420; --card:#1a2133; --line:#2b3550; --text:#e8ecf7; --sub:#8f9bb8; --accent:#ffb020; --ok:#3ddc97; --bad:#ff5d6c; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Noto Sans KR",sans-serif; }
+  #app { max-width:560px; margin:0 auto; padding:12px 14px 40px; }
+  h1 { font-size:20px; margin:6px 0 10px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px; margin-bottom:12px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  .row.wrap { flex-wrap:wrap; }
+  .grow { flex:1; }
+  .sub { color:var(--sub); font-size:13px; }
+  button { background:#2a3553; color:var(--text); border:0; border-radius:10px; padding:11px 14px; font-size:15px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#1a1200; font-weight:700; }
+  button:disabled { opacity:.4; }
+  input, select { background:#0f1420; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:11px; font-size:16px; width:100%; }
+  .hidden { display:none !important; }
+  .stat { display:flex; gap:12px; font-size:14px; }
+  .bar { height:6px; background:#0f1420; border-radius:4px; overflow:hidden; margin-top:6px; }
+  .bar > i { display:block; height:100%; background:var(--accent); }
+  .item { display:flex; justify-content:space-between; align-items:center; padding:9px 0; border-top:1px solid var(--line); gap:8px; }
+  .item:first-child { border-top:0; }
+  .tag { font-size:11px; padding:2px 6px; border-radius:6px; background:#2a3553; color:var(--sub); margin-left:4px; }
+  .tag.host { background:var(--accent); color:#1a1200; }
+  /* 레이스 */
+  .lane { position:relative; height:42px; border-bottom:1px dashed var(--line); }
+  .lane .name { position:absolute; left:4px; top:2px; font-size:11px; color:var(--sub); }
+  .lane .car { position:absolute; top:12px; font-size:22px; transition:left .25s linear; transform:translateX(-4px); }
+  .lane.me { background:rgba(255,176,32,.07); }
+  .finish { position:absolute; right:0; top:0; bottom:0; width:6px; background:repeating-linear-gradient(0deg,#fff 0 6px,#222 6px 12px); }
+  #track { position:relative; margin-right:10px; }
+  #prompt { font-size:44px; text-align:center; letter-spacing:8px; margin:16px 0 8px; font-weight:800; color:var(--accent); }
+  #hintLine { text-align:center; height:20px; color:var(--ok); font-size:14px; }
+  #msg { text-align:center; height:20px; font-size:14px; }
+  #count { font-size:72px; text-align:center; font-weight:800; }
+  .toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); background:#000c; padding:10px 16px; border-radius:20px; font-size:14px; z-index:9; }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>⌨️🏎️ 타자 레이싱 <span class="sub">초성 단어 게임</span></h1>
+
+  <div id="profile" class="card hidden">
+    <div class="row">
+      <div class="grow">
+        <div><b id="pNick"></b> <span class="tag" id="pLevel"></span></div>
+        <div class="bar"><i id="pXp"></i></div>
+      </div>
+      <div class="stat"><span>💰 <b id="pPoints"></b></span><span id="pCar"></span></div>
+    </div>
+  </div>
+
+  <!-- 로비 -->
+  <div id="lobby" class="hidden">
+    <div class="card">
+      <div class="row"><input id="nickInput" maxlength="12" placeholder="닉네임"><button id="nickSave">저장</button></div>
+    </div>
+    <div class="card">
+      <div class="row wrap">
+        <button class="primary grow" id="btnQuick">빠른 입장</button>
+        <button class="grow" id="btnSoloAi">AI와 대결</button>
+        <button class="grow" id="btnSolo">혼자 연습</button>
+      </div>
+      <div class="sub" style="margin-top:6px">빠른 입장: 대기 중인 방이 있으면 입장, 없으면 혼자 시작합니다.</div>
+    </div>
+    <div class="card">
+      <div class="row"><b class="grow">방 만들기</b></div>
+      <div class="row" style="margin-top:8px">
+        <input id="roomName" maxlength="20" placeholder="방 이름 (선택)">
+        <select id="roomMax" style="width:90px"></select>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <select id="roomAi"></select>
+        <button class="primary" id="btnCreate">만들기</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row"><b class="grow">열린 방</b><button id="btnRefresh">새로고침</button><button id="btnShop">🚗 차고/상점</button></div>
+      <div id="roomList"></div>
+    </div>
+  </div>
+
+  <!-- 대기방 -->
+  <div id="room" class="hidden">
+    <div class="card">
+      <div class="row"><b class="grow" id="rName"></b><span class="sub" id="rCount"></span></div>
+      <div id="rPlayers"></div>
+    </div>
+    <div class="card">
+      <div class="row wrap">
+        <button class="primary grow" id="btnStart">레이스 시작</button>
+        <button id="btnAddAi">+AI</button>
+        <button id="btnRemoveAi">-AI</button>
+        <button id="btnRoomShop">🚗 차고</button>
+        <button id="btnLeave">나가기</button>
+      </div>
+      <div class="sub" style="margin-top:6px" id="rHint"></div>
+    </div>
+  </div>
+
+  <!-- 레이스 -->
+  <div id="race" class="hidden">
+    <div class="card"><div id="track"></div></div>
+    <div id="count" class="hidden"></div>
+    <div id="playArea" class="hidden">
+      <div id="prompt"></div>
+      <div id="hintLine"></div>
+      <div id="msg"></div>
+      <form id="form" class="row">
+        <input id="answer" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="초성에 맞는 단어를 입력 후 Enter">
+        <button class="primary" type="submit">제출</button>
+      </form>
+      <div class="row" style="margin-top:8px">
+        <button class="grow" id="btnSkip">⏭ 건너뛰기 <span id="skipN"></span></button>
+        <button class="grow" id="btnHint">💡 힌트 <span id="hintN"></span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 결과 -->
+  <div id="result" class="hidden">
+    <div class="card"><b>🏁 결과</b><div id="resultList"></div></div>
+    <div class="row"><button class="primary grow" id="btnAgain">방으로 돌아가기</button></div>
+  </div>
+
+  <!-- 상점 -->
+  <div id="shop" class="hidden">
+    <div class="card">
+      <div class="row"><b class="grow">🚗 차고 / 상점</b><button id="btnShopBack">닫기</button></div>
+      <div id="carList"></div>
+    </div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const views = ['lobby', 'room', 'race', 'result', 'shop'];
+let ws, profile, cars = [], carMap = {}, roomState = null, lanes = [], lastView = 'lobby';
+let stunTimer = null, stunnedUntil = 0, myPrompt = null, shopReturn = 'lobby';
+
+// 플레이어 ID (브라우저에 저장)
+let playerId = localStorage.getItem('typingRacePid');
+if (!playerId) { playerId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now()).replace(/[^A-Za-z0-9_-]/g, ''); localStorage.setItem('typingRacePid', playerId); }
+
+function show(v) { views.forEach((x) => $(x).classList.toggle('hidden', x !== v)); lastView = v; $('profile').classList.toggle('hidden', !profile || v === 'race'); }
+function toast(t) { const el = $('toast'); el.textContent = t; el.classList.remove('hidden'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.add('hidden'), 2200); }
+const send = (o) => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}`);
+  ws.onopen = () => send({ type: 'hello', playerId, nick: localStorage.getItem('typingRaceNick') || undefined });
+  ws.onclose = () => { toast('연결이 끊겼습니다. 다시 연결 중…'); setTimeout(connect, 1500); };
+  ws.onmessage = (e) => handle(JSON.parse(e.data));
+}
+
+function renderProfile() {
+  if (!profile) return;
+  $('profile').classList.toggle('hidden', lastView === 'race');
+  $('pNick').textContent = profile.nick;
+  $('pLevel').textContent = `Lv.${profile.level}`;
+  $('pPoints').textContent = profile.points.toLocaleString();
+  const c = carMap[profile.car];
+  $('pCar').textContent = c ? `${c.emoji} ${c.name}` : '';
+  const base = (profile.level - 1) * 100;
+  $('pXp').style.width = `${Math.min(100, ((profile.xp - base) / 100) * 100)}%`;
+  $('nickInput').value = profile.nick;
+}
+
+function handle(m) {
+  switch (m.type) {
+    case 'welcome':
+      profile = m.profile; cars = m.cars; carMap = Object.fromEntries(cars.map((c) => [c.id, c]));
+      localStorage.setItem('typingRaceNick', profile.nick);
+      $('roomMax').innerHTML = Array.from({ length: m.config.maxPlayers - 1 }, (_, i) => `<option value="${i + 2}" ${i + 2 === 10 ? 'selected' : ''}>최대 ${i + 2}인</option>`).join('');
+      $('roomAi').innerHTML = Array.from({ length: 10 }, (_, i) => `<option value="${i}">AI ${i}명 추가</option>`).join('');
+      renderProfile(); show('lobby'); break;
+    case 'profile':
+      profile = m.profile; localStorage.setItem('typingRaceNick', profile.nick); renderProfile();
+      if (m.notice) toast(m.notice);
+      if (lastView === 'shop') renderShop();
+      break;
+    case 'rooms': renderRooms(m.rooms); break;
+    case 'room': roomState = m.room; if (m.room.state !== 'racing' && lastView !== 'result' && lastView !== 'shop') { renderRoom(); show('room'); } else if (lastView === 'result' || lastView === 'shop') renderRoom(); break;
+    case 'left': roomState = null; show('lobby'); break;
+    case 'countdown': startCountdown(m.seconds); break;
+    case 'race_start': startRace(m); break;
+    case 'prompt': showPrompt(m); break;
+    case 'progress': updateTrack(m.pos); break;
+    case 'correct': flash(m.boosted ? '🔥 부스트!' : '✅', 'var(--ok)'); break;
+    case 'wrong': stun(m.stunMs); break;
+    case 'hint': $('hintLine').textContent = `힌트: ${m.text}`; $('hintN').textContent = `(${m.hints})`; $('btnHint').disabled = m.hints <= 0; break;
+    case 'finished': if (m.id === playerId) { $('playArea').classList.add('hidden'); toast(`🏁 ${m.place}등으로 도착!`); } break;
+    case 'result': renderResult(m); break;
+    case 'error': toast(m.message); break;
+  }
+}
+
+// ── 로비/방
+function renderRooms(list) {
+  $('roomList').innerHTML = list.length
+    ? list.map((r) => `<div class="item"><div><b>${esc(r.name)}</b><div class="sub">방장 ${esc(r.host || '')} · ${r.count}/${r.max}</div></div><button data-join="${r.id}" ${r.count >= r.max ? 'disabled' : ''}>입장</button></div>`).join('')
+    : '<div class="sub" style="padding:10px 0">열린 방이 없습니다. 방을 만들거나 혼자 시작해 보세요.</div>';
+}
+function renderRoom() {
+  const r = roomState; if (!r) return;
+  const isHost = r.host === playerId;
+  $('rName').textContent = r.name;
+  $('rCount').textContent = `${r.players.length}/${r.max}명`;
+  $('rPlayers').innerHTML = r.players.map((p) => {
+    const c = carMap[p.carId];
+    return `<div class="item"><div>${c ? c.emoji : ''} ${esc(p.nick)}${p.id === r.host ? '<span class="tag host">방장</span>' : ''}${p.ai ? '<span class="tag">AI</span>' : ''}</div><span class="sub">${c ? esc(c.name) : ''}</span></div>`;
+  }).join('');
+  ['btnStart', 'btnAddAi', 'btnRemoveAi'].forEach((id) => $(id).classList.toggle('hidden', !isHost));
+  $('btnStart').disabled = r.state !== 'waiting';
+  $('rHint').textContent = isHost ? '방장이 시작 버튼을 누르면 레이스가 시작됩니다. 혼자라면 AI를 추가해 보세요.' : '방장이 시작하기를 기다리는 중…';
+}
+
+// ── 레이스
+function startCountdown(sec) {
+  show('race'); $('track').innerHTML = ''; $('playArea').classList.add('hidden'); $('count').classList.remove('hidden');
+  let n = sec; $('count').textContent = n;
+  const t = setInterval(() => { n--; if (n <= 0) { clearInterval(t); $('count').textContent = 'GO!'; } else $('count').textContent = n; }, 1000);
+}
+function startRace(m) {
+  lanes = m.lanes; show('race');
+  $('count').classList.add('hidden');
+  $('track').innerHTML = lanes.map((l) => {
+    const c = carMap[l.carId];
+    return `<div class="lane ${l.id === playerId ? 'me' : ''}" data-id="${l.id}"><span class="name">${esc(l.nick)}</span><span class="car" style="left:0%">${c ? c.emoji : '🚗'}</span></div>`;
+  }).join('') + '<div class="finish"></div>';
+  const me = lanes.some((l) => l.id === playerId);
+  $('playArea').classList.toggle('hidden', !me);
+  $('answer').value = ''; $('answer').focus();
+}
+function updateTrack(pos) {
+  for (const [id, p] of Object.entries(pos)) {
+    const lane = document.querySelector(`.lane[data-id="${CSS.escape(id)}"] .car`);
+    if (lane) lane.style.left = `calc(${Math.min(100, p)}% - ${p / 100 * 24}px)`;
+  }
+}
+function showPrompt(m) {
+  myPrompt = m;
+  $('prompt').textContent = m.ini; $('hintLine').textContent = '';
+  $('skipN').textContent = `(${m.skips})`; $('hintN').textContent = `(${m.hints})`;
+  $('btnSkip').disabled = m.skips <= 0; $('btnHint').disabled = m.hints <= 0;
+  $('answer').value = ''; $('answer').focus();
+}
+function flash(t, color) { const el = $('msg'); el.textContent = t; el.style.color = color; clearTimeout(flash.t); flash.t = setTimeout(() => (el.textContent = ''), 900); }
+function stun(ms) {
+  stunnedUntil = Date.now() + ms; flash(`❌ 오답! ${(ms / 1000).toFixed(1)}초 정지`, 'var(--bad)');
+  $('answer').disabled = true; clearTimeout(stunTimer);
+  stunTimer = setTimeout(() => { $('answer').disabled = false; $('answer').value = ''; $('answer').focus(); }, ms);
+}
+function renderResult(m) {
+  profile = m.profile; renderProfile();
+  $('resultList').innerHTML = m.ranking.map((r) => {
+    const c = carMap[r.carId];
+    const medal = r.rank === 1 ? '🥇' : r.rank === 2 ? '🥈' : r.rank === 3 ? '🥉' : `${r.rank}`;
+    return `<div class="item"><div>${medal} ${c ? c.emoji : ''} ${esc(r.nick)}${r.ai ? '<span class="tag">AI</span>' : ''}${r.id === playerId ? '<span class="tag host">나</span>' : ''}</div><div class="sub">${r.ai ? '' : `+${r.points}P · +${r.xp}XP`}${r.done ? '' : ' (미완주)'}</div></div>`;
+  }).join('');
+  show('result');
+}
+
+// ── 상점
+function renderShop() {
+  $('carList').innerHTML = cars.map((c) => {
+    const owned = profile.owned.includes(c.id), equipped = profile.car === c.id;
+    const locked = profile.level < c.levelReq;
+    const opts = [
+      c.speed ? `속도 +${Math.round(c.speed * 100)}%` : '', c.shield ? `오답 페널티 -${Math.round(c.shield * 100)}%` : '',
+      c.boost ? `부스트 ${Math.round(c.boost * 100)}%` : '', c.skips ? `건너뛰기 ${c.skips}` : '', c.hints ? `힌트 ${c.hints}` : '',
+    ].filter(Boolean).join(' · ') || '기본 차량';
+    let btn;
+    if (equipped) btn = '<button disabled>장착 중</button>';
+    else if (owned) btn = `<button data-select="${c.id}">장착</button>`;
+    else if (locked) btn = `<button disabled>Lv.${c.levelReq} 필요</button>`;
+    else btn = `<button class="primary" data-buy="${c.id}" ${profile.points < c.price ? 'disabled' : ''}>${c.price.toLocaleString()}P</button>`;
+    return `<div class="item"><div><b>${c.emoji} ${esc(c.name)}</b> <span class="tag">Lv.${c.levelReq}</span><div class="sub">${opts}</div></div>${btn}</div>`;
+  }).join('');
+}
+
+// ── 이벤트
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('button'); if (!t) return;
+  if (t.dataset.join) send({ type: 'join_room', roomId: t.dataset.join });
+  if (t.dataset.buy) send({ type: 'buy_car', carId: t.dataset.buy });
+  if (t.dataset.select) send({ type: 'select_car', carId: t.dataset.select });
+});
+$('nickSave').onclick = () => send({ type: 'set_nick', nick: $('nickInput').value });
+$('btnQuick').onclick = () => send({ type: 'quick', ai: true });
+$('btnSoloAi').onclick = () => send({ type: 'solo', ai: true });
+$('btnSolo').onclick = () => send({ type: 'solo', ai: false });
+$('btnCreate').onclick = () => send({ type: 'create_room', name: $('roomName').value, max: +$('roomMax').value, ai: +$('roomAi').value });
+$('btnRefresh').onclick = () => send({ type: 'list_rooms' });
+$('btnShop').onclick = () => { shopReturn = 'lobby'; renderShop(); show('shop'); };
+$('btnRoomShop').onclick = () => { shopReturn = 'room'; renderShop(); show('shop'); };
+$('btnShopBack').onclick = () => show(shopReturn);
+$('btnStart').onclick = () => send({ type: 'start' });
+$('btnAddAi').onclick = () => send({ type: 'add_ai' });
+$('btnRemoveAi').onclick = () => send({ type: 'remove_ai' });
+$('btnLeave').onclick = () => send({ type: 'leave_room' });
+$('btnAgain').onclick = () => { if (roomState) { renderRoom(); show('room'); } else show('lobby'); };
+$('btnSkip').onclick = () => { send({ type: 'skip' }); $('answer').focus(); };
+$('btnHint').onclick = () => { send({ type: 'hint' }); $('answer').focus(); };
+$('form').onsubmit = (e) => {
+  e.preventDefault();
+  if (Date.now() < stunnedUntil) return;
+  const v = $('answer').value.trim(); if (!v) return;
+  send({ type: 'answer', text: v }); $('answer').value = '';
+};
+connect();
+</script>
+</body>
+</html>
