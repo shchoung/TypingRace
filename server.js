@@ -24,9 +24,16 @@ const XP_PER_LEVEL = 100;
 
 // ───────── 사전 / 초성 문제 (dict.js) ─────────
 // dict/words.txt(표준국어대사전·우리말샘에서 변환한 사전)가 있으면 사전에 있는 단어만 정답으로 인정한다.
-// 없으면 내장 소형 목록으로 동작하며, 이때는 초성만 맞으면 정답이다. STRICT_DICT=0/1 로 직접 지정할 수도 있다.
+// 정답 판정은 항상 사전 기준이다 (초성이 맞아도 사전에 없는 글자 조합은 오답). 개발 중 테스트용으로만 STRICT_DICT=0 으로 끌 수 있다.
+// 사전 파일이 없으면 내장 소형 목록(약 250단어)만 정답으로 인정되므로 실서비스에서는 사전을 꼭 넣어야 한다.
+// REQUIRE_DICT=1 이면 사전 파일이 없을 때 서버가 시작되지 않는다 (배포에서 사전이 빠지는 사고 방지).
 const DICT = loadDictionary();
-const STRICT_DICT = process.env.STRICT_DICT ? process.env.STRICT_DICT === '1' : DICT.external;
+const STRICT_DICT = process.env.STRICT_DICT !== '0';
+if (process.env.REQUIRE_DICT === '1' && !DICT.external) {
+  console.error('[dict] REQUIRE_DICT=1 인데 사전 파일(dict/words.txt 또는 DICT_FILE)을 찾지 못했습니다. 종료합니다.');
+  process.exit(1);
+}
+if (STRICT_DICT && !DICT.external) console.warn('[dict] ⚠ 사전 파일이 없어 내장 소형 목록의 단어만 정답으로 인정됩니다. tools/build-dict.js 로 사전을 만들어 dict/ 에 넣으세요.');
 
 function validate(text, ini) {
   if (text.length !== ini.length) return false;
