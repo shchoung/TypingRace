@@ -416,7 +416,7 @@ setInterval(() => {
 store.init().then(() => {
   server.listen(PORT, () => console.log(
     `타자 레이싱 서버 실행 중: http://localhost:${PORT}\n저장소: ${store.mode}\n` +
-    `사전: ${DICT.source} (${DICT.size.toLocaleString()}단어, 출제 패턴 ${DICT.patterns.toLocaleString()}개) — 정답 판정: ${STRICT_DICT ? '사전 단어만 인정' : '초성만 맞으면 인정'}`));
+    `사전: ${DICT.source} (${DICT.size.toLocaleString()}단어${DICT.familiar ? `, 익숙한 단어 ${DICT.familiar.toLocaleString()}` : ''}, 출제 패턴 ${DICT.patterns.toLocaleString()}개) — 정답 판정: ${STRICT_DICT ? '사전 단어만 인정' : '초성만 맞으면 인정'}`));
 }).catch((e) => { console.error('[db] 초기화 실패, 종료합니다:', e.message); process.exit(1); });
 
 // Render 는 재배포/재시작 때 SIGTERM 을 보낸다 → 아직 저장 안 된 변경을 DB에 쓰고 종료
