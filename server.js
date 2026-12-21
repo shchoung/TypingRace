@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
 const { loadDictionary, initials } = require('./dict');
+const { loadThemes } = require('./themes');
 const { CARS, CAR_MAP } = require('./cars');
 const { createStore } = require('./store');
 
@@ -35,13 +36,29 @@ if (process.env.REQUIRE_DICT === '1' && !DICT.external) {
 }
 if (STRICT_DICT && !DICT.external) console.warn('[dict] ⚠ 사전 파일이 없어 내장 소형 목록의 단어만 정답으로 인정됩니다. tools/build-dict.js 로 사전을 만들어 dict/ 에 넣으세요.');
 
-function validate(text, ini) {
-  if (text.length !== ini.length) return false;
-  if (!/^[가-힣]+$/.test(text)) return false;
-  if (initials(text) !== ini) return false;
-  return STRICT_DICT ? DICT.has(text) : true;
+const THEMES = loadThemes();
+if (THEMES.enabled) console.log(`[themes] ${THEMES.list.length}개 주제: ${THEMES.list.map((t) => t.emoji + t.name + '(' + t.size + ')').join(' ')}`);
+else console.log('[themes] 주제 없음 — 일반 사전으로 진행합니다.');
+const missLogged = new Set();
+
+// 결과: {ok:true} 또는 {ok:false, reason:'wrong'|'notword'|'offtheme'}
+function validate(text, ini, theme) {
+  if (text.length !== ini.length || !/^[가-힣]+$/.test(text) || initials(text) !== ini) return { ok: false, reason: 'wrong' };
+  if (!STRICT_DICT) return { ok: true };
+  if (theme && theme.has(text)) return { ok: true };
+  if (DICT.external) {
+    if (theme) {
+      if (DICT.has(text)) {
+        const k = theme.id + ':' + text;
+        if (missLogged.size < 5000 && !missLogged.has(k)) { missLogged.add(k); console.log(`[theme-miss] ${theme.name}: ${text}`); }
+        return { ok: false, reason: 'offtheme' };
+      }
+      return { ok: false, reason: 'notword' };
+    }
+    return DICT.has(text) ? { ok: true } : { ok: false, reason: 'notword' };
+  }
+  return DICT.has(text) ? { ok: true } : { ok: false, reason: 'wrong' };
 }
-const makePrompts = (n) => DICT.makePrompts(n);
 
 // ───────── 플레이어 저장소 (store.js: DATABASE_URL 이 있으면 PostgreSQL, 없으면 JSON 파일) ─────────
 // 접속(hello) 때 DB에서 불러와 메모리에 두고, 값을 바꾼 뒤 store.touch(id) 로 저장 예약한다.
@@ -131,17 +148,22 @@ function destroyRoom(room) {
 }
 
 // ───────── 레이스 ─────────
+const themeInfo = (t) => (t ? { id: t.id, name: t.name, emoji: t.emoji } : null);
+
 function startRace(room) {
   if (room.state !== 'waiting') return;
   room.state = 'countdown';
   pushRoom(room);
-  broadcast(room, { type: 'countdown', seconds: 3 });
+  room.theme = THEMES.pick(room.lastTheme);
+  room.lastTheme = room.theme ? room.theme.id : null;
+  broadcast(room, { type: 'countdown', seconds: 3, theme: themeInfo(room.theme) });
   setTimeout(() => { if (rooms.has(room.id) && room.state === 'countdown') beginRace(room); }, 3000);
   pushLobby();
 }
 
 function beginRace(room) {
-  const prompts = makePrompts(PROMPT_COUNT);
+  const theme = room.theme || null;
+  const prompts = theme ? theme.makePrompts(PROMPT_COUNT) : DICT.makePrompts(PROMPT_COUNT);
   const st = {};
   const now = Date.now();
   for (const p of room.players.values()) {
@@ -151,10 +173,10 @@ function beginRace(room) {
       nextAt: now + 2500 + Math.random() * 2500, // AI용
     };
   }
-  room.race = { prompts, st, startedAt: now, finishOrder: [] };
+  room.race = { theme, prompts, st, startedAt: now, finishOrder: [] };
   room.state = 'racing';
   broadcast(room, {
-    type: 'race_start', trackLen: TRACK_LEN,
+    type: 'race_start', trackLen: TRACK_LEN, theme: themeInfo(theme),
     lanes: [...room.players.values()].map((p) => ({ id: p.id, nick: p.nick, ai: p.ai, carId: p.carId })),
   });
   for (const p of room.players.values()) if (!p.ai) sendPrompt(room, p);
@@ -242,10 +264,11 @@ function endRace(room) {
     }
     return { id: p.id, nick: p.nick, ai: p.ai, carId: p.carId, rank, pos: +r.st[p.id].pos.toFixed(1), done: r.st[p.id].done, points, xp };
   });
+  const theme = r.theme;
   room.state = 'waiting';
   room.race = null;
   for (const p of room.players.values()) {
-    if (!p.ai) send(p.ws, { type: 'result', ranking, profile: publicProfile(getProfile(p.id)) });
+    if (!p.ai) send(p.ws, { type: 'result', theme: themeInfo(theme), ranking, profile: publicProfile(getProfile(p.id)) });
   }
   pushRoom(room);
   pushLobby();
@@ -260,11 +283,12 @@ function onAnswer(ws, text) {
   if (now < s.stunUntil) return send(ws, { type: 'wrong', stunMs: s.stunUntil - now });
   text = String(text || '').trim().slice(0, 20);
   const pr = room.race.prompts[s.idx];
-  if (validate(text, pr.ini)) return advance(room, p);
+  const v = validate(text, pr.ini, room.race.theme);
+  if (v.ok) return advance(room, p);
   const car = CAR_MAP[p.carId];
   const stun = Math.round(WRONG_STUN_MS * (1 - car.shield));
   s.stunUntil = now + stun;
-  send(ws, { type: 'wrong', stunMs: stun });
+  send(ws, { type: 'wrong', stunMs: stun, reason: v.reason });
 }
 
 // ───────── 메시지 처리 ─────────
