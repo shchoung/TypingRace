@@ -46,7 +46,7 @@
 <body>
 <div id="app">
   <div class="row">
-    <h1 class="grow">⌨️🏎️ 타자 레이싱 <span class="sub">대국민 치매 예방 프로젝트</span></h1>
+    <h1 class="grow">⌨️🏎️ 타자 레이싱 <span class="sub">초성 단어 게임</span></h1>
     <button class="snd" id="btnBgm" title="배경음악">🎵</button>
     <button class="snd" id="btnSfx" title="효과음">🔊</button>
   </div>
@@ -111,6 +111,7 @@
 
   <!-- 레이스 -->
   <div id="race" class="hidden">
+    <div class="card" id="themeBanner" style="text-align:center;font-size:20px;font-weight:700;display:none"></div>
     <div class="card"><div id="track"></div></div>
     <div id="count" class="hidden"></div>
     <div id="playArea" class="hidden">
@@ -130,7 +131,7 @@
 
   <!-- 결과 -->
   <div id="result" class="hidden">
-    <div class="card"><b>🏁 결과</b><div id="resultList"></div></div>
+    <div class="card"><b id="resultTitle">🏁 결과</b><div id="resultList"></div></div>
     <div class="row"><button class="primary grow" id="btnAgain">방으로 돌아가기</button></div>
   </div>
 
@@ -201,12 +202,12 @@ function handle(m) {
     case 'rooms': renderRooms(m.rooms); break;
     case 'room': roomState = m.room; if (m.room.state !== 'racing' && lastView !== 'result' && lastView !== 'shop') { renderRoom(); show('room'); } else if (lastView === 'result' || lastView === 'shop') renderRoom(); break;
     case 'left': roomState = null; show('lobby'); break;
-    case 'countdown': startCountdown(m.seconds); break;
+    case 'countdown': startCountdown(m.seconds, m.theme); break;
     case 'race_start': startRace(m); break;
     case 'prompt': showPrompt(m); break;
     case 'progress': updateTrack(m.pos); break;
     case 'correct': flash(m.boosted ? '🔥 부스트!' : '✅', 'var(--ok)'); Sound.sfx(m.boosted ? 'boost' : 'correct'); break;
-    case 'wrong': stun(m.stunMs); Sound.sfx('wrong'); break;
+    case 'wrong': stun(m.stunMs, m.reason); Sound.sfx('wrong'); break;
     case 'hint': Sound.sfx('click'); $('hintLine').textContent = `힌트: ${m.text}`; $('hintN').textContent = `(${m.hints})`; $('btnHint').disabled = m.hints <= 0; break;
     case 'finished': if (m.id === playerId) { $('playArea').classList.add('hidden'); toast(`🏁 ${m.place}등으로 도착!`); Sound.sfx('finish'); } break;
     case 'result': renderResult(m); break;
@@ -235,13 +236,18 @@ function renderRoom() {
 }
 
 // ── 레이스
-function startCountdown(sec) {
-  show('race'); $('track').innerHTML = ''; $('playArea').classList.add('hidden'); $('count').classList.remove('hidden');
+function setTheme(t) {
+  const el = $('themeBanner');
+  if (!t) { el.style.display = 'none'; return; }
+  el.style.display = ''; el.textContent = `${t.emoji} 주제: ${t.name}`;
+}
+function startCountdown(sec, theme) {
+  show('race'); setTheme(theme); $('track').innerHTML = ''; $('playArea').classList.add('hidden'); $('count').classList.remove('hidden');
   let n = sec; $('count').textContent = n; Sound.sfx('tick');
   const t = setInterval(() => { n--; if (n <= 0) { clearInterval(t); $('count').textContent = 'GO!'; Sound.sfx('go'); } else { $('count').textContent = n; Sound.sfx('tick'); } }, 1000);
 }
 function startRace(m) {
-  lanes = m.lanes; show('race');
+  lanes = m.lanes; show('race'); setTheme(m.theme);
   Sound.theme('race');
   $('count').classList.add('hidden');
   $('track').innerHTML = lanes.map((l) => {
@@ -266,13 +272,15 @@ function showPrompt(m) {
   $('answer').value = ''; $('answer').focus();
 }
 function flash(t, color) { const el = $('msg'); el.textContent = t; el.style.color = color; clearTimeout(flash.t); flash.t = setTimeout(() => (el.textContent = ''), 900); }
-function stun(ms) {
-  stunnedUntil = Date.now() + ms; flash(`❌ 오답! ${(ms / 1000).toFixed(1)}초 정지`, 'var(--bad)');
+const WRONG_TEXT = { offtheme: '주제 목록에 없는 단어예요', notword: '사전에 없는 단어예요' };
+function stun(ms, reason) {
+  stunnedUntil = Date.now() + ms; flash(`❌ ${WRONG_TEXT[reason] || '오답!'} ${(ms / 1000).toFixed(1)}초 정지`, 'var(--bad)');
   $('answer').disabled = true; clearTimeout(stunTimer);
   stunTimer = setTimeout(() => { $('answer').disabled = false; $('answer').value = ''; $('answer').focus(); }, ms);
 }
 function renderResult(m) {
   profile = m.profile; renderProfile();
+  $('resultTitle').textContent = m.theme ? `🏁 결과 · ${m.theme.emoji} ${m.theme.name}` : '🏁 결과';
   $('resultList').innerHTML = m.ranking.map((r) => {
     const c = carMap[r.carId];
     const medal = r.rank === 1 ? '🥇' : r.rank === 2 ? '🥈' : r.rank === 3 ? '🥉' : `${r.rank}`;
